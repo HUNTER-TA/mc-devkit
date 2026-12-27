@@ -1,0 +1,1061 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# mc-dev — Unified Minecraft Plugin Development, Build, Test Server & Release CLI
+# Part of mc-devkit
+# ==============================================================================
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+    DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+    SOURCE="$(readlink "${SOURCE}")"
+    [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+CLI_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+DEVKIT_DIR="${MC_DEVKIT_DIR:-$(cd "${CLI_DIR}/.." && pwd)}"
+
+color_info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+color_ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
+color_warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
+color_err()  { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; }
+
+die() {
+    color_err "$*"
+    exit 1
+}
+
+find_gh() {
+    if [[ -n "${GH_BIN:-}" && -x "${GH_BIN}" ]]; then
+        echo "${GH_BIN}"
+    elif command -v gh >/dev/null 2>&1; then
+        command -v gh
+    else
+        die "gh CLI が見つかりません。GitHub CLI を導入するか GH_BIN を設定してください。"
+    fi
+}
+
+detect_git_repo_slug() {
+    local repo_dir="$1"
+    local remote
+    remote="$(git -C "${repo_dir}" remote get-url origin 2>/dev/null || true)"
+    if [[ "${remote}" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+        echo "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
+detect_devkit_repo() {
+    if [[ -n "${MC_DEVKIT_REPO:-}" ]]; then
+        echo "${MC_DEVKIT_REPO}"
+        return 0
+    fi
+    detect_git_repo_slug "${DEVKIT_DIR}"
+}
+
+detect_github_owner() {
+    if [[ -n "${MC_GITHUB_OWNER:-}" ]]; then
+        echo "${MC_GITHUB_OWNER}"
+        return 0
+    fi
+    local devkit_repo
+    if devkit_repo="$(detect_devkit_repo 2>/dev/null)"; then
+        echo "${devkit_repo%%/*}"
+        return 0
+    fi
+    if command -v gh >/dev/null 2>&1; then
+        local login
+        login="$(gh api user -q .login 2>/dev/null || true)"
+        if [[ -n "${login}" ]]; then
+            echo "${login}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+resolve_builder_image() {
+    if [[ -n "${MC_BUILDER_IMAGE:-}" ]]; then
+        echo "${MC_BUILDER_IMAGE}"
+        return 0
+    fi
+    local owner
+    if owner="$(detect_github_owner 2>/dev/null)"; then
+        local owner_lower="${owner,,}"
+        echo "ghcr.io/${owner_lower}/mc-plugin-builder:jdk21"
+        return 0
+    fi
+    echo "mc-plugin-builder:jdk21"
+}
+
+BUILDER_IMAGE="$(resolve_builder_image)"
+GRADLE_CACHE_DIR="${MC_GRADLE_CACHE:-${HOME}/.cache/mc-gradle}"
+PLUGINS_ROOT="${MC_PLUGINS_DIR:-$(cd "${DEVKIT_DIR}/.." && pwd)}"
+TEST_SERVER_ROOT="${MC_TEST_SERVER_DIR:-${HOME}/.cache/mc-devkit/test-server}"
+DEFAULT_MC_VERSION="${MC_DEFAULT_VERSION:-1.21.4}"
+DEFAULT_VELOCITY_VERSION="${MC_DEFAULT_VELOCITY_VERSION:-3.4.0-SNAPSHOT}"
+
+find_project_root() {
+    local dir="${PWD}"
+    while [[ "${dir}" != "/" ]]; do
+        if [[ -f "${dir}/gradlew" && ( -f "${dir}/settings.gradle.kts" || -f "${dir}/settings.gradle" ) ]]; then
+            echo "${dir}"
+            return 0
+        fi
+        dir="$(dirname "${dir}")"
+    done
+    die "Gradle プロジェクトルート（gradlew + settings.gradle.kts）が見つかりません。プラグインディレクトリ内で実行してください。"
+}
+
+detect_project_platform() {
+    local project_dir="$1"
+    if [[ -f "${project_dir}/src/main/resources/velocity-plugin.json" ]]; then
+        echo "velocity"
+    else
+        echo "paper"
+    fi
+}
+
+ensure_builder_image() {
+    if docker image inspect "${BUILDER_IMAGE}" >/dev/null 2>&1; then
+        return 0
+    fi
+    color_info "Pulling builder image ${BUILDER_IMAGE}..."
+    if docker pull "${BUILDER_IMAGE}" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -f "${DEVKIT_DIR}/docker/Dockerfile" ]]; then
+        color_warn "Pull に失敗したため ${DEVKIT_DIR}/docker/Dockerfile からローカルビルドします..."
+        docker build -f "${DEVKIT_DIR}/docker/Dockerfile" -t "${BUILDER_IMAGE}" "${DEVKIT_DIR}/docker"
+        return 0
+    fi
+    die "ビルダーイメージ ${BUILDER_IMAGE} を取得できませんでした。"
+}
+
+run_in_builder() {
+    local project_dir="$1"
+    shift
+    ensure_builder_image
+    mkdir -p "${GRADLE_CACHE_DIR}"
+
+    docker run --rm \
+        -u "$(id -u):$(id -g)" \
+        -e HOME=/tmp/gradle-home \
+        -e GRADLE_USER_HOME=/tmp/gradle-cache \
+        -e PLUGIN_VERSION="${PLUGIN_VERSION:-}" \
+        -e MAVEN_GROUP_ID="${MAVEN_GROUP_ID:-}" \
+        -e MAVEN_STAGING_DIR="${MAVEN_STAGING_DIR:-}" \
+        -v "${project_dir}:/workspace" \
+        -v "${GRADLE_CACHE_DIR}:/tmp/gradle-cache" \
+        "${BUILDER_IMAGE}" \
+        bash -c "mkdir -p /tmp/gradle-home && $*"
+}
+
+cmd_build() {
+    local skip_checks="false"
+    local version_override=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --skip-checks) skip_checks="true" ;;
+            --version)
+                shift
+                [[ $# -gt 0 ]] || die "--version には値が必要です"
+                version_override="$1"
+                ;;
+            -h|--help)
+                cat <<'USAGE'
+Usage: mc-dev build [--skip-checks] [--version <version>]
+USAGE
+                return 0
+                ;;
+            *) die "不明なオプション: $1" ;;
+        esac
+        shift
+    done
+
+    local project_dir plugin_slug
+    project_dir="$(find_project_root)"
+    plugin_slug="$(basename "${project_dir}")"
+    mkdir -p "${project_dir}/dist"
+
+    if [[ -n "${version_override}" ]]; then
+        export PLUGIN_VERSION="${version_override}"
+    fi
+
+    local gradle_tasks="check shadowJar"
+    if [[ "${skip_checks}" == "true" ]]; then
+        gradle_tasks="shadowJar"
+    fi
+
+    color_info "[${plugin_slug}] Running Gradle: ${gradle_tasks}"
+    run_in_builder "${project_dir}" "chmod +x ./gradlew && ./gradlew --no-daemon ${gradle_tasks}"
+
+    local jar_src=""
+    shopt -s nullglob
+    local candidates=("${project_dir}"/build/libs/*-all.jar)
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        for f in "${project_dir}"/build/libs/*.jar; do
+            case "${f}" in
+                *-sources.jar|*-javadoc.jar|*-plain.jar) continue ;;
+                *) candidates+=("${f}") ;;
+            esac
+        done
+    fi
+    shopt -u nullglob
+
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        die "ビルド成果物 JAR が build/libs/ に見つかりませんでした。"
+    fi
+
+    # Pick most recently modified candidate
+    jar_src="$(ls -t "${candidates[@]}" | head -n 1)"
+    local jar_base jar_dest
+    jar_base="$(basename "${jar_src}")"
+    jar_base="${jar_base%-all.jar}.jar"
+    jar_dest="dist/${jar_base}"
+
+    rm -f "${project_dir}/dist/${plugin_slug}"-*.jar "${project_dir}/dist/${plugin_slug}"-*.jar.sha256
+    cp "${jar_src}" "${project_dir}/${jar_dest}"
+    (cd "${project_dir}/dist" && sha256sum "${jar_base}" > "${jar_base}.sha256")
+    color_ok "Build succeeded: ${jar_dest}"
+    cat "${project_dir}/${jar_dest}.sha256"
+}
+
+cmd_test() {
+    local project_dir
+    project_dir="$(find_project_root)"
+    color_info "[$(basename "${project_dir}")] Running unit tests..."
+    run_in_builder "${project_dir}" "chmod +x ./gradlew && ./gradlew --no-daemon test"
+}
+
+cmd_check() {
+    local project_dir
+    project_dir="$(find_project_root)"
+    color_info "[$(basename "${project_dir}")] Running checks..."
+    run_in_builder "${project_dir}" "chmod +x ./gradlew && ./gradlew --no-daemon check"
+}
+
+cmd_gradle() {
+    local project_dir
+    project_dir="$(find_project_root)"
+    [[ $# -gt 0 ]] || die "Usage: mc-dev gradle <gradle-args...>"
+    color_info "[$(basename "${project_dir}")] ./gradlew $*"
+    run_in_builder "${project_dir}" "chmod +x ./gradlew && ./gradlew --no-daemon $*"
+}
+
+server_container_name() {
+    local profile="$1"
+    echo "mc-devkit-test-${profile}"
+}
+
+cmd_server() {
+    local subcmd="${1:-}"
+    if [[ -z "${subcmd}" || "${subcmd}" == "-h" || "${subcmd}" == "--help" ]]; then
+        cat <<'USAGE'
+Usage: mc-dev server <subcommand> [options]
+
+Subcommands:
+  up       テストサーバーをオンデマンド起動 (--type paper|purpur|velocity, --mc-version, --port, --memory, --cpus, --profile)
+  down     テストサーバーを停止・コンテナ削除 (--type, --profile, --clean, --all)
+  restart  テストサーバーを再起動 (--type, --profile)
+  logs     サーバーログを表示 (-f, --tail N, --type, --profile)
+  rcon     Paper/Purpur テストサーバーへ RCON コマンド送信 (<command>, --type, --profile)
+  status   テストサーバーの稼働状態一覧を表示
+USAGE
+        return 0
+    fi
+    shift
+
+    case "${subcmd}" in
+        up)      cmd_server_up "$@" ;;
+        down)    cmd_server_down "$@" ;;
+        restart) cmd_server_restart "$@" ;;
+        logs)    cmd_server_logs "$@" ;;
+        rcon)    cmd_server_rcon "$@" ;;
+        status)  cmd_server_status "$@" ;;
+        *) die "不明な server サブコマンド: ${subcmd}" ;;
+    esac
+}
+
+cmd_server_up() {
+    local srv_type="paper"
+    local mc_version="${DEFAULT_MC_VERSION}"
+    local port=""
+    local memory=""
+    local cpus="2"
+    local profile=""
+    local velocity_ver="latest"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; srv_type="${1,,}" ;;
+            --mc-version) shift; mc_version="$1" ;;
+            --velocity-version) shift; velocity_ver="$1" ;;
+            --port) shift; port="$1" ;;
+            --memory) shift; memory="$1" ;;
+            --cpus) shift; cpus="$1" ;;
+            --profile) shift; profile="$1" ;;
+            -h|--help)
+                cat <<'USAGE'
+Usage: mc-dev server up [--type paper|purpur|velocity] [--mc-version 1.21.4] [--port <port>] [--memory 2G] [--cpus 2] [--profile <name>]
+USAGE
+                return 0
+                ;;
+            *) die "不明なオプション: $1" ;;
+        esac
+        shift
+    done
+
+    case "${srv_type}" in
+        paper|purpur|velocity) ;;
+        *) die "--type は paper / purpur / velocity のいずれかを指定してください。" ;;
+    esac
+
+    [[ -n "${profile}" ]] || profile="${srv_type}"
+    local cname data_dir
+    cname="$(server_container_name "${profile}")"
+    data_dir="${TEST_SERVER_ROOT}/${profile}"
+
+    if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
+        color_ok "テストサーバー '${cname}' は既に稼働中です。"
+        return 0
+    fi
+    if docker ps -a --format '{{.Names}}' | grep -qx "${cname}"; then
+        docker rm -f "${cname}" >/dev/null
+    fi
+
+    mkdir -p "${data_dir}/plugins"
+
+    if [[ "${srv_type}" == "velocity" ]]; then
+        [[ -n "${port}" ]] || port="25577"
+        [[ -n "${memory}" ]] || memory="512M"
+        color_info "Starting Velocity test server '${cname}' (port=${port}, memory=${memory})..."
+        docker run -d \
+            --name "${cname}" \
+            --restart no \
+            --label "dev.mcdevkit.test-server=true" \
+            --label "dev.mcdevkit.server-type=velocity" \
+            --label "dev.mcdevkit.profile=${profile}" \
+            --cpus "${cpus}" \
+            --memory "${memory}" \
+            -p "127.0.0.1:${port}:25577/tcp" \
+            -e TZ="Asia/Tokyo" \
+            -e UID="$(id -u)" \
+            -e GID="$(id -g)" \
+            -e TYPE="VELOCITY" \
+            -e VELOCITY_VERSION="${velocity_ver}" \
+            -e INIT_MEMORY="256M" \
+            -e MAX_MEMORY="${memory}" \
+            -v "${data_dir}:/server" \
+            itzg/mc-proxy:java21-alpine >/dev/null
+    else
+        [[ -n "${port}" ]] || port="25565"
+        [[ -n "${memory}" ]] || memory="2G"
+        local itzg_type="${srv_type^^}"
+        local container_mem
+        # Give container headroom above JVM heap
+        if [[ "${memory}" =~ ^([0-9]+)[Gg]$ ]]; then
+            container_mem="$((BASH_REMATCH[1] + 1))g"
+        else
+            container_mem="3g"
+        fi
+        color_info "Starting ${itzg_type} ${mc_version} test server '${cname}' (port=${port}, heap=${memory})..."
+        docker run -d \
+            --name "${cname}" \
+            --restart no \
+            --label "dev.mcdevkit.test-server=true" \
+            --label "dev.mcdevkit.server-type=${srv_type}" \
+            --label "dev.mcdevkit.profile=${profile}" \
+            --cpus "${cpus}" \
+            --memory "${container_mem}" \
+            -p "127.0.0.1:${port}:25565/tcp" \
+            -e TZ="Asia/Tokyo" \
+            -e UID="$(id -u)" \
+            -e GID="$(id -g)" \
+            -e EULA="TRUE" \
+            -e TYPE="${itzg_type}" \
+            -e VERSION="${mc_version}" \
+            -e ONLINE_MODE="FALSE" \
+            -e ENABLE_RCON="TRUE" \
+            -e RCON_PASSWORD="mcdevkit-local" \
+            -e LEVEL_TYPE="flat" \
+            -e GENERATE_STRUCTURES="FALSE" \
+            -e SPAWN_ANIMALS="FALSE" \
+            -e SPAWN_MONSTERS="FALSE" \
+            -e SPAWN_NPCS="FALSE" \
+            -e DIFFICULTY="peaceful" \
+            -e VIEW_DISTANCE="6" \
+            -e SIMULATION_DISTANCE="4" \
+            -e INIT_MEMORY="512M" \
+            -e MAX_MEMORY="${memory}" \
+            -v "${data_dir}:/data" \
+            itzg/minecraft-server:java21-alpine >/dev/null
+    fi
+
+    color_ok "テストサーバー '${cname}' を起動しました（データ: ${data_dir}）"
+    echo "  ログ確認: mc-dev server logs -f --profile ${profile}"
+    echo "  停止削除: mc-dev server down --profile ${profile}"
+}
+
+cmd_server_down() {
+    local srv_type="paper"
+    local profile=""
+    local clean="false"
+    local all="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; srv_type="${1,,}" ;;
+            --profile) shift; profile="$1" ;;
+            --clean) clean="true" ;;
+            --all) all="true" ;;
+            *) die "不明なオプション: $1" ;;
+        esac
+        shift
+    done
+
+    if [[ "${all}" == "true" ]]; then
+        local names
+        names="$(docker ps -a --filter "label=dev.mcdevkit.test-server=true" --format '{{.Names}}')"
+        if [[ -z "${names}" ]]; then
+            color_info "稼働中/停止中のテストサーバーはありません。"
+        else
+            while IFS= read -r c; do
+                [[ -n "${c}" ]] || continue
+                color_info "Stopping & removing ${c}..."
+                docker stop -t 20 "${c}" >/dev/null 2>&1 || true
+                docker rm -f "${c}" >/dev/null 2>&1 || true
+            done <<< "${names}"
+            color_ok "全テストサーバーを停止・削除しました。"
+        fi
+        if [[ "${clean}" == "true" && -d "${TEST_SERVER_ROOT}" ]]; then
+            rm -rf "${TEST_SERVER_ROOT}"
+            color_ok "テストサーバーデータを初期化しました: ${TEST_SERVER_ROOT}"
+        fi
+        return 0
+    fi
+
+    [[ -n "${profile}" ]] || profile="${srv_type}"
+    local cname data_dir
+    cname="$(server_container_name "${profile}")"
+    data_dir="${TEST_SERVER_ROOT}/${profile}"
+
+    if docker ps -a --format '{{.Names}}' | grep -qx "${cname}"; then
+        color_info "Stopping & removing ${cname}..."
+        docker stop -t 20 "${cname}" >/dev/null 2>&1 || true
+        docker rm -f "${cname}" >/dev/null 2>&1 || true
+        color_ok "停止・削除完了: ${cname}"
+    else
+        color_warn "コンテナ '${cname}' は存在しません。"
+    fi
+
+    if [[ "${clean}" == "true" && -d "${data_dir}" ]]; then
+        rm -rf "${data_dir}"
+        color_ok "データディレクトリを削除しました: ${data_dir}"
+    fi
+}
+
+cmd_server_restart() {
+    local srv_type="paper"
+    local profile=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; srv_type="${1,,}" ;;
+            --profile) shift; profile="$1" ;;
+            *) die "不明なオプション: $1" ;;
+        esac
+        shift
+    done
+    [[ -n "${profile}" ]] || profile="${srv_type}"
+    local cname
+    cname="$(server_container_name "${profile}")"
+    docker ps -a --format '{{.Names}}' | grep -qx "${cname}" || die "テストサーバー '${cname}' が見つかりません。先に 'mc-dev server up' を実行してください。"
+    color_info "Restarting ${cname}..."
+    docker restart -t 20 "${cname}" >/dev/null
+    color_ok "再起動しました: ${cname}"
+}
+
+cmd_server_logs() {
+    local srv_type="paper"
+    local profile=""
+    local follow="false"
+    local tail_n="100"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; srv_type="${1,,}" ;;
+            --profile) shift; profile="$1" ;;
+            -f|--follow) follow="true" ;;
+            --tail) shift; tail_n="$1" ;;
+            *) die "不明なオプション: $1" ;;
+        esac
+        shift
+    done
+    [[ -n "${profile}" ]] || profile="${srv_type}"
+    local cname
+    cname="$(server_container_name "${profile}")"
+    docker ps -a --format '{{.Names}}' | grep -qx "${cname}" || die "テストサーバー '${cname}' が見つかりません。"
+    if [[ "${follow}" == "true" ]]; then
+        docker logs -f --tail "${tail_n}" "${cname}"
+    else
+        docker logs --tail "${tail_n}" "${cname}"
+    fi
+}
+
+cmd_server_rcon() {
+    local srv_type="paper"
+    local profile=""
+    local cmd_args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; srv_type="${1,,}" ;;
+            --profile) shift; profile="$1" ;;
+            *) cmd_args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#cmd_args[@]} -gt 0 ]] || die "Usage: mc-dev server rcon \"<command>\" [--profile <name>]"
+    [[ -n "${profile}" ]] || profile="${srv_type}"
+    local cname
+    cname="$(server_container_name "${profile}")"
+    docker ps --format '{{.Names}}' | grep -qx "${cname}" || die "テストサーバー '${cname}' は稼働していません。"
+    docker exec "${cname}" rcon-cli "${cmd_args[*]}"
+}
+
+cmd_server_status() {
+    color_info "テストサーバー状態一覧:"
+    docker ps -a \
+        --filter "label=dev.mcdevkit.test-server=true" \
+        --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+}
+
+cmd_deploy() {
+    local srv_type=""
+    local profile=""
+    local skip_build="false"
+    local do_restart="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; srv_type="${1,,}" ;;
+            --profile) shift; profile="$1" ;;
+            --skip-build) skip_build="true" ;;
+            --restart) do_restart="true" ;;
+            -h|--help)
+                cat <<'USAGE'
+Usage: mc-dev deploy [--type paper|purpur|velocity] [--profile <name>] [--skip-build] [--restart]
+USAGE
+                return 0
+                ;;
+            *) die "不明なオプション: $1" ;;
+        esac
+        shift
+    done
+
+    local project_dir plugin_slug
+    project_dir="$(find_project_root)"
+    plugin_slug="$(basename "${project_dir}")"
+    [[ -n "${srv_type}" ]] || srv_type="$(detect_project_platform "${project_dir}")"
+    [[ -n "${profile}" ]] || profile="${srv_type}"
+
+    if [[ "${skip_build}" != "true" ]]; then
+        cmd_build
+    fi
+
+    shopt -s nullglob
+    local jars=("${project_dir}"/dist/*.jar)
+    shopt -u nullglob
+    [[ ${#jars[@]} -gt 0 ]] || die "dist/*.jar が見つかりません。先に 'mc-dev build' を実行してください。"
+    local jar_src
+    jar_src="$(ls -t "${jars[@]}" | head -n 1)"
+
+    local plugins_dir="${TEST_SERVER_ROOT}/${profile}/plugins"
+    mkdir -p "${plugins_dir}"
+    rm -f "${plugins_dir}/${plugin_slug}"-*.jar
+    cp "${jar_src}" "${plugins_dir}/"
+    color_ok "Deployed $(basename "${jar_src}") -> ${plugins_dir}/"
+
+    local cname
+    cname="$(server_container_name "${profile}")"
+    if [[ "${do_restart}" == "true" ]]; then
+        if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
+            cmd_server_restart --profile "${profile}"
+        else
+            color_warn "テストサーバー '${cname}' は未起動のため再起動をスキップしました（'mc-dev server up --type ${srv_type}' で起動してください）。"
+        fi
+    fi
+}
+
+cmd_release() {
+    local tag=""
+    local notes=""
+    local notes_file=""
+    local prerelease="false"
+    local skip_watch="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --notes) shift; notes="$1" ;;
+            --notes-file) shift; notes_file="$1" ;;
+            --prerelease) prerelease="true" ;;
+            --skip-watch) skip_watch="true" ;;
+            -h|--help)
+                cat <<'USAGE'
+Usage: mc-dev release <vX.Y.Z> [--notes "<text>" | --notes-file <path>] [--prerelease] [--skip-watch]
+USAGE
+                return 0
+                ;;
+            -*) die "不明なオプション: $1" ;;
+            *)
+                [[ -z "${tag}" ]] || die "タグは1つだけ指定してください。"
+                tag="$1"
+                ;;
+        esac
+        shift
+    done
+
+    [[ -n "${tag}" ]] || die "リリースタグを指定してください（例: mc-dev release v1.0.0）。"
+    [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || die "タグ形式が不正です（例: v1.0.0, v1.0.0-rc.1）: ${tag}"
+
+    local project_dir
+    project_dir="$(find_project_root)"
+    cd "${project_dir}"
+
+    if [[ -n "$(git status --porcelain)" ]]; then
+        die "未コミットの変更があります。コミットしてからリリースしてください。"
+    fi
+    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+        die "タグ ${tag} は既に存在します。"
+    fi
+
+    local version_name="${tag#v}"
+    color_info "Pre-release verification build (PLUGIN_VERSION=${version_name})..."
+    PLUGIN_VERSION="${version_name}" cmd_build
+
+    if [[ -n "${notes_file}" ]]; then
+        [[ -f "${notes_file}" ]] || die "notes-file が見つかりません: ${notes_file}"
+        git tag -a "${tag}" -F "${notes_file}"
+    elif [[ -n "${notes}" ]]; then
+        git tag -a "${tag}" -m "${notes}"
+    else
+        git tag -a "${tag}" -m "Release ${tag}"
+    fi
+
+    color_info "Pushing branch and tag ${tag} to origin..."
+    git push origin HEAD
+    git push origin "${tag}"
+    color_ok "タグ ${tag} を push しました。"
+
+    if [[ "${skip_watch}" != "true" ]]; then
+        local gh_bin
+        gh_bin="$(find_gh)"
+        color_info "GitHub Actions リリースワークフローを監視します..."
+        sleep 3
+        local run_id
+        run_id="$("${gh_bin}" run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)"
+        if [[ -n "${run_id}" ]]; then
+            "${gh_bin}" run watch "${run_id}" --exit-status
+            color_ok "GitHub Release ${tag} が完了しました！"
+        else
+            color_warn "リリースワークフロー実行 ID を取得できませんでした。GitHub Actions タブで確認してください。"
+        fi
+    fi
+}
+
+cmd_new() {
+    local slug=""
+    local platform="paper"
+    local lang="java"
+    local pkg=""
+    local display_name=""
+    local mc_version="${DEFAULT_MC_VERSION}"
+    local velocity_version="${DEFAULT_VELOCITY_VERSION}"
+    local with_common="false"
+    local owner_opt=""
+    local devkit_repo_opt=""
+    local target_parent="${PLUGINS_ROOT}"
+    local no_git="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --type) shift; platform="${1,,}" ;;
+            --lang) shift; lang="${1,,}" ;;
+            --package) shift; pkg="$1" ;;
+            --display-name) shift; display_name="$1" ;;
+            --mc-version) shift; mc_version="$1" ;;
+            --velocity-version) shift; velocity_version="$1" ;;
+            --with-common) with_common="true" ;;
+            --owner) shift; owner_opt="$1" ;;
+            --devkit-repo) shift; devkit_repo_opt="$1" ;;
+            --dir) shift; target_parent="$1" ;;
+            --no-git) no_git="true" ;;
+            -h|--help)
+                cat <<'USAGE'
+Usage: mc-dev new <plugin-slug> [options]
+
+Options:
+  --type paper|velocity         ターゲットプラットフォーム (既定: paper)
+  --lang java|kotlin            開発言語 (既定: java)
+  --package <group.id>          Java/Kotlin パッケージ名 (未指定時は自動生成)
+  --display-name <Name>         PascalCase のプラグイン表示名 (未指定時は自動生成)
+  --mc-version <ver>            Paper 対象 Minecraft バージョン (既定: 1.21.4)
+  --velocity-version <ver>      Velocity API バージョン (既定: 3.4.0-SNAPSHOT)
+  --with-common                 mc-devkit-common 共通ライブラリを最初から組み込む
+  --dir <parent-dir>            生成先の親ディレクトリ (既定: MC_PLUGINS_DIR)
+  --owner <github-owner>        GitHub オーナー名の上書き
+  --devkit-repo <owner/repo>    Reusable Workflow 参照先リポジトリの上書き
+  --no-git                      Git 初期化をスキップ
+USAGE
+                return 0
+                ;;
+            -*) die "不明なオプション: $1" ;;
+            *)
+                [[ -z "${slug}" ]] || die "プラグイン名は1つだけ指定してください。"
+                slug="$1"
+                ;;
+        esac
+        shift
+    done
+
+    [[ -n "${slug}" ]] || die "プラグイン名を指定してください（例: mc-dev new my-plugin）。"
+    [[ "${slug}" =~ ^[a-z][a-z0-9-]*$ ]] || die "プラグイン名は小文字英数字とハイフンのみ（先頭は英小文字）にしてください: ${slug}"
+
+    case "${platform}" in
+        paper|velocity) ;;
+        *) die "--type は paper または velocity を指定してください。" ;;
+    esac
+    case "${lang}" in
+        java|kotlin) ;;
+        *) die "--lang は java または kotlin を指定してください。" ;;
+    esac
+
+    local owner devkit_repo
+    if [[ -n "${owner_opt}" ]]; then
+        owner="${owner_opt}"
+    elif ! owner="$(detect_github_owner 2>/dev/null)"; then
+        owner="your-owner"
+    fi
+    local owner_lower="${owner,,}"
+
+    if [[ -n "${devkit_repo_opt}" ]]; then
+        devkit_repo="${devkit_repo_opt}"
+    elif ! devkit_repo="$(detect_devkit_repo 2>/dev/null)"; then
+        devkit_repo="${owner}/mc-devkit"
+    fi
+
+    if [[ -z "${display_name}" ]]; then
+        display_name="$(python3 -c 'import sys; s=sys.argv[1]; print("".join(p.capitalize() for p in s.split("-") if p))' "${slug}")"
+    fi
+    [[ "${display_name}" =~ ^[A-Za-z][A-Za-z0-9]*$ ]] || die "--display-name は英数字のみ（先頭英字）にしてください: ${display_name}"
+
+    if [[ -z "${pkg}" ]]; then
+        local owner_pkg="${owner_lower//[^a-z0-9]/}"
+        local slug_pkg="${slug//[^a-z0-9]/}"
+        pkg="io.github.${owner_pkg}.${slug_pkg}"
+    fi
+    local pkg_path="${pkg//./\/}"
+    local plugin_id="${slug//-/_}"
+    local paper_api_ver
+    paper_api_ver="$(python3 -c 'import sys; parts=sys.argv[1].split("."); print(".".join(parts[:2]) if len(parts)>=2 else sys.argv[1])' "${mc_version}")"
+
+    local builder_image="ghcr.io/${owner_lower}/mc-plugin-builder:jdk21"
+    local common_group_id="io.github.${owner_lower}"
+    local common_maven_url="https://${owner_lower}.github.io/${devkit_repo#*/}/maven"
+
+    local platform_label lang_label
+    if [[ "${platform}" == "paper" ]]; then
+        platform_label="Paper / Purpur (${mc_version})"
+    else
+        platform_label="Velocity (${velocity_version})"
+    fi
+    if [[ "${lang}" == "kotlin" ]]; then
+        lang_label="Kotlin"
+    else
+        lang_label="Java 21"
+    fi
+
+    local target_dir="${target_parent}/${slug}"
+    [[ ! -e "${target_dir}" ]] || die "出力先が既に存在します: ${target_dir}"
+
+    local tpl_shared="${DEVKIT_DIR}/templates/shared"
+    local tpl_specific="${DEVKIT_DIR}/templates/${platform}-${lang}"
+    [[ -d "${tpl_specific}" ]] || die "テンプレートが見つかりません: ${tpl_specific}"
+
+    color_info "Creating ${platform}/${lang} plugin '${slug}' at ${target_dir}..."
+    mkdir -p "${target_dir}"
+    cp -a "${tpl_shared}/." "${target_dir}/"
+    cp -a "${tpl_specific}/." "${target_dir}/"
+
+    # Copy Gradle Wrapper from mc-devkit-common so new projects work immediately
+    local wrapper_src="${DEVKIT_DIR}/libraries/mc-devkit-common"
+    if [[ -f "${wrapper_src}/gradlew" && -d "${wrapper_src}/gradle/wrapper" ]]; then
+        mkdir -p "${target_dir}/gradle/wrapper"
+        cp -a "${wrapper_src}/gradlew" "${wrapper_src}/gradlew.bat" "${target_dir}/"
+        cp -a "${wrapper_src}/gradle/wrapper/." "${target_dir}/gradle/wrapper/"
+    fi
+
+    # Move main/test source files into package directory
+    local ext="java"
+    local src_lang="java"
+    if [[ "${lang}" == "kotlin" ]]; then
+        ext="kt"
+        src_lang="kotlin"
+    fi
+    mkdir -p "${target_dir}/src/main/${src_lang}/${pkg_path}" "${target_dir}/src/test/${src_lang}/${pkg_path}"
+    mv "${target_dir}/src/main/${src_lang}/__MAIN_CLASS__.${ext}" \
+       "${target_dir}/src/main/${src_lang}/${pkg_path}/${display_name}Plugin.${ext}"
+    mv "${target_dir}/src/test/${src_lang}/__MAIN_CLASS__Test.${ext}" \
+       "${target_dir}/src/test/${src_lang}/${pkg_path}/${display_name}PluginTest.${ext}"
+
+    # Render template placeholders safely with Python
+    python3 - "${target_dir}" "${slug}" "${plugin_id}" "${display_name}" "${pkg}" "${mc_version}" "${paper_api_ver}" "${velocity_version}" "${owner}" "${owner_lower}" "${devkit_repo}" "${builder_image}" "${common_group_id}" "${common_maven_url}" "${platform}" "${platform_label}" "${lang_label}" "${with_common}" <<'PY'
+import sys
+from pathlib import Path
+
+(
+    target_dir,
+    slug,
+    plugin_id,
+    display_name,
+    pkg,
+    mc_version,
+    paper_api_ver,
+    velocity_version,
+    owner,
+    owner_lower,
+    devkit_repo,
+    builder_image,
+    common_group_id,
+    common_maven_url,
+    platform,
+    platform_label,
+    lang_label,
+    with_common,
+) = sys.argv[1:]
+
+use_common = with_common == "true"
+
+if use_common:
+    common_repo_block = f'    maven("{common_maven_url}")\n'
+    common_dep_block = "    implementation(libs.mc.devkit.common)\n"
+    common_relocate_block = f'    relocate("dev.mcdevkit.common", "{pkg}.libs.mcdevkit")\n'
+else:
+    common_repo_block = f'    // Optional mc-devkit-common Maven repo:\n    // maven("{common_maven_url}")\n'
+    common_dep_block = "    // implementation(libs.mc.devkit.common)\n"
+    common_relocate_block = f'    // relocate("dev.mcdevkit.common", "{pkg}.libs.mcdevkit")\n'
+
+replacements = {
+    "__PLUGIN_SLUG__": slug,
+    "__PLUGIN_ID__": plugin_id,
+    "__DISPLAY_NAME__": display_name,
+    "__PACKAGE_NAME__": pkg,
+    "__MC_VERSION__": mc_version,
+    "__PAPER_API_VERSION__": paper_api_ver,
+    "__VELOCITY_VERSION__": velocity_version,
+    "__OWNER__": owner,
+    "__OWNER_LOWER__": owner_lower,
+    "__DEVKIT_REPO__": devkit_repo,
+    "__BUILDER_IMAGE__": builder_image,
+    "__COMMON_GROUP_ID__": common_group_id,
+    "__COMMON_MAVEN_URL__": common_maven_url,
+    "__PLATFORM__": platform,
+    "__PLATFORM_LABEL__": platform_label,
+    "__LANG_LABEL__": lang_label,
+    "__COMMON_REPO_BLOCK__": common_repo_block,
+    "__COMMON_DEP_BLOCK__": common_dep_block,
+    "__COMMON_RELOCATE_BLOCK__": common_relocate_block,
+}
+
+root = Path(target_dir)
+for path in root.rglob("*"):
+    if not path.is_file():
+        continue
+    if path.suffix in (".jar", ".png", ".ico", ".zip"):
+        continue
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        continue
+    updated = text
+    for k, v in replacements.items():
+        updated = updated.replace(k, v)
+    if updated != text:
+        path.write_text(updated, encoding="utf-8")
+PY
+
+    chmod +x "${target_dir}/gradlew" "${target_dir}/scripts/build-jar.sh" 2>/dev/null || true
+
+    if [[ "${no_git}" != "true" ]]; then
+        (
+            cd "${target_dir}"
+            git init -b main >/dev/null
+            git commit --allow-empty -m "chore: initial commit" >/dev/null
+            git add -A
+            git commit -m "chore: initialize ${slug} (${platform}/${lang}) from mc-devkit template" >/dev/null
+        )
+    fi
+
+    color_ok "新規プラグインを作成しました: ${target_dir}"
+    echo "  次のステップ:"
+    echo "    cd ${target_dir}"
+    echo "    mc-dev build"
+    echo "    mc-dev server up --type ${platform} && mc-dev deploy --restart"
+}
+
+cmd_deps() {
+    local subcmd="${1:-check}"
+    [[ "${subcmd}" == "check" ]] || die "Usage: mc-dev deps check"
+
+    local master_toml="${DEVKIT_DIR}/templates/versions-master.toml"
+    [[ -f "${master_toml}" ]] || die "基準ファイルが見つかりません: ${master_toml}"
+
+    python3 - "${master_toml}" "${PLUGINS_ROOT}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+master_path = Path(sys.argv[1])
+plugins_root = Path(sys.argv[2])
+
+def parse_versions(toml_path: Path) -> dict[str, str]:
+    versions = {}
+    in_section = False
+    for line in toml_path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("["):
+            in_section = (s == "[versions]")
+            continue
+        if in_section:
+            m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]+)"', s)
+            if m:
+                versions[m.group(1)] = m.group(2)
+    return versions
+
+master = parse_versions(master_path)
+drift_count = 0
+checked = 0
+
+for child in sorted(plugins_root.iterdir()):
+    if not child.is_dir() or child.name == "mc-devkit":
+        continue
+    toml = child / "gradle" / "libs.versions.toml"
+    if not toml.is_file():
+        continue
+    checked += 1
+    actual = parse_versions(toml)
+    diffs = []
+    for key, val in actual.items():
+        if key in master and master[key] != val:
+            diffs.append((key, val, master[key]))
+    if diffs:
+        drift_count += len(diffs)
+        print(f"[DRIFT] {child.name}:")
+        for key, val, exp in diffs:
+            print(f"  - {key}: {val} (master: {exp})")
+    else:
+        print(f"[OK] {child.name}")
+
+if checked == 0:
+    print("チェック対象のプラグインプロジェクトはまだありません。")
+elif drift_count == 0:
+    print(f"\n全 {checked} プラグインの依存バージョンが master と一致しています。")
+else:
+    print(f"\n{drift_count} 件のバージョン差分が見つかりました。")
+    sys.exit(1)
+PY
+}
+
+cmd_doctor() {
+    color_info "mc-devkit 環境診断"
+    echo "  DEVKIT_DIR       : ${DEVKIT_DIR}"
+    echo "  PLUGINS_ROOT     : ${PLUGINS_ROOT}"
+    echo "  DEVKIT_REPO      : $(detect_devkit_repo 2>/dev/null || echo '(未設定)')"
+    echo "  GITHUB_OWNER     : $(detect_github_owner 2>/dev/null || echo '(未検出)')"
+    echo "  BUILDER_IMAGE    : ${BUILDER_IMAGE}"
+    echo "  GRADLE_CACHE_DIR : ${GRADLE_CACHE_DIR}"
+    echo "  TEST_SERVER_ROOT : ${TEST_SERVER_ROOT}"
+    echo ""
+
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        color_ok "Docker デーモン利用可能"
+    else
+        color_err "Docker が利用できません"
+    fi
+
+    if docker image inspect "${BUILDER_IMAGE}" >/dev/null 2>&1; then
+        color_ok "ビルダーイメージ取得済み: ${BUILDER_IMAGE}"
+    else
+        color_warn "ビルダーイメージ未取得（初回ビルド時に自動 pull/build されます）: ${BUILDER_IMAGE}"
+    fi
+
+    if [[ -d "${GRADLE_CACHE_DIR}" ]]; then
+        color_ok "共通 Gradle キャッシュ: ${GRADLE_CACHE_DIR}"
+    else
+        color_warn "共通 Gradle キャッシュ未作成（初回ビルド時に自動作成）: ${GRADLE_CACHE_DIR}"
+    fi
+
+    if command -v gh >/dev/null 2>&1; then
+        if gh auth status >/dev/null 2>&1; then
+            color_ok "gh CLI 認証済み"
+        else
+            color_warn "gh CLI はありますが未ログインです"
+        fi
+    else
+        color_warn "gh CLI 未導入（release 監視時に必要）"
+    fi
+
+    local running_srvs
+    running_srvs="$(docker ps --filter "label=dev.mcdevkit.test-server=true" --format '{{.Names}}' | tr '\n' ' ')"
+    if [[ -n "${running_srvs// }" ]]; then
+        color_info "稼働中のテストサーバー: ${running_srvs}"
+    else
+        color_ok "稼働中のテストサーバーなし（省リソース状態）"
+    fi
+}
+
+usage() {
+    cat <<'USAGE'
+mc-dev — Unified Minecraft Plugin Development CLI (mc-devkit)
+
+Usage: mc-dev <command> [options]
+
+Commands:
+  new <slug> [opts]      新規プラグインプロジェクトを雛形から作成 (Paper/Velocity x Java/Kotlin)
+  build [opts]           テスト・チェック・Shadow JAR ビルドを実行し dist/ へ出力
+  test                   ユニットテストを実行
+  check                  チェックタスクを実行
+  gradle <args...>       ビルダーコンテナ内で任意の Gradle コマンドを実行
+  deploy [opts]          ビルドしてローカルテストサーバーの plugins/ へ配備
+  server <subcmd>        ローカル検証用 Docker テストサーバー制御 (up/down/restart/logs/rcon/status)
+  release <vX.Y.Z>       検証ビルド → タグ作成・push → GitHub Actions リリース監視
+  deps check             全プラグインの gradle/libs.versions.toml バージョン乖離チェック
+  doctor                 ローカル開発環境を一括診断
+USAGE
+}
+
+main() {
+    local cmd="${1:-}"
+    if [[ -z "${cmd}" || "${cmd}" == "-h" || "${cmd}" == "--help" ]]; then
+        usage
+        return 0
+    fi
+    shift
+
+    case "${cmd}" in
+        new)     cmd_new "$@" ;;
+        build)   cmd_build "$@" ;;
+        test)    cmd_test "$@" ;;
+        check)   cmd_check "$@" ;;
+        gradle)  cmd_gradle "$@" ;;
+        deploy)  cmd_deploy "$@" ;;
+        server)  cmd_server "$@" ;;
+        release) cmd_release "$@" ;;
+        deps)    cmd_deps "$@" ;;
+        doctor)  cmd_doctor "$@" ;;
+        *) die "不明なコマンド: ${cmd}（'mc-dev --help' を参照してください）" ;;
+    esac
+}
+
+main "$@"
