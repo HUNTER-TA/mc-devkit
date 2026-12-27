@@ -1,0 +1,80 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.hunter-ta",
+    "module": "mc-devkit-common",
+    "version": "0.1.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.12.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 21,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "mc-devkit-common-0.1.0.jar",
+          "url": "mc-devkit-common-0.1.0.jar",
+          "size": 10876,
+          "sha512": "6797ac2917f97d309fe3e45448f1bdb89157530139ea5a8952b56b1c2aff7212033cb6ddab23473bc784faa094f6c7dc8a20abfba0fbd154a97ebae3a68ce73a",
+          "sha256": "97403f0c1b86e12e499aa5148cafff743417a657782911bf42fef3e445fcda98",
+          "sha1": "d544c2d3a33300caf84ff6b0249b1d619552df41",
+          "md5": "086fabd148b174af40f3b1d6209c3373"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 21,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "mc-devkit-common-0.1.0.jar",
+          "url": "mc-devkit-common-0.1.0.jar",
+          "size": 10876,
+          "sha512": "6797ac2917f97d309fe3e45448f1bdb89157530139ea5a8952b56b1c2aff7212033cb6ddab23473bc784faa094f6c7dc8a20abfba0fbd154a97ebae3a68ce73a",
+          "sha256": "97403f0c1b86e12e499aa5148cafff743417a657782911bf42fef3e445fcda98",
+          "sha1": "d544c2d3a33300caf84ff6b0249b1d619552df41",
+          "md5": "086fabd148b174af40f3b1d6209c3373"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "mc-devkit-common-0.1.0-sources.jar",
+          "url": "mc-devkit-common-0.1.0-sources.jar",
+          "size": 5798,
+          "sha512": "5866803830e0c139ae612f345c5b849193dd21d6984167bec9599c5f81ceda32fb777a493f802872d132d9c7ef7e1a481bee2f571ea52962a1ca7cb05bd262ad",
+          "sha256": "78e4fd797925650b49901fa4a8a713201b6e6bc15f799083da5e6474b77efd01",
+          "sha1": "8acce219ab9f086dbe44514d6f064e7e491a7eea",
+          "md5": "e7a7ae3894cad4f8d9db1b65b0e1996b"
+        }
+      ]
+    }
+  ]
+}
