@@ -1,0 +1,19 @@
+# Gradle & Build outputs
+.gradle/
+build/
+dist/
+out/
+.kotlin/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Local staging / temporary files
+local-staging/
+*.log
+*.tmp
+.env
+.env.*
