@@ -330,7 +330,12 @@ USAGE
     if [[ "${srv_type}" == "velocity" ]]; then
         [[ -n "${port}" ]] || port="25577"
         [[ -n "${memory}" ]] || memory="512M"
-        color_info "Starting Velocity test server '${cname}' (port=${port}, memory=${memory})..."
+        local proxy_image="${MC_VELOCITY_IMAGE:-itzg/mc-proxy:java25}"
+        local container_mem="1g"
+        if [[ "${memory}" =~ ^([0-9]+)[Gg]$ ]]; then
+            container_mem="$((BASH_REMATCH[1] + 1))g"
+        fi
+        color_info "Starting Velocity test server '${cname}' (image=${proxy_image}, port=${port}, heap=${memory})..."
         docker run -d \
             --name "${cname}" \
             --restart no \
@@ -338,7 +343,7 @@ USAGE
             --label "dev.mcdevkit.server-type=velocity" \
             --label "dev.mcdevkit.profile=${profile}" \
             --cpus "${cpus}" \
-            --memory "${memory}" \
+            --memory "${container_mem}" \
             -p "127.0.0.1:${port}:25577/tcp" \
             -e TZ="Asia/Tokyo" \
             -e UID="$(id -u)" \
@@ -348,10 +353,11 @@ USAGE
             -e INIT_MEMORY="256M" \
             -e MAX_MEMORY="${memory}" \
             -v "${data_dir}:/server" \
-            itzg/mc-proxy:java21-alpine >/dev/null
+            "${proxy_image}" >/dev/null
     else
         [[ -n "${port}" ]] || port="25565"
         [[ -n "${memory}" ]] || memory="2G"
+        local server_image="${MC_SERVER_IMAGE:-itzg/minecraft-server:java21-alpine}"
         local itzg_type="${srv_type^^}"
         local container_mem
         # Give container headroom above JVM heap
@@ -360,7 +366,7 @@ USAGE
         else
             container_mem="3g"
         fi
-        color_info "Starting ${itzg_type} ${mc_version} test server '${cname}' (port=${port}, heap=${memory})..."
+        color_info "Starting ${itzg_type} ${mc_version} test server '${cname}' (image=${server_image}, port=${port}, heap=${memory})..."
         docker run -d \
             --name "${cname}" \
             --restart no \
@@ -390,7 +396,7 @@ USAGE
             -e INIT_MEMORY="512M" \
             -e MAX_MEMORY="${memory}" \
             -v "${data_dir}:/data" \
-            itzg/minecraft-server:java21-alpine >/dev/null
+            "${server_image}" >/dev/null
     fi
 
     color_ok "テストサーバー '${cname}' を起動しました（データ: ${data_dir}）"
