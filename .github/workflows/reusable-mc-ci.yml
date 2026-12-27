@@ -1,0 +1,98 @@
+name: Reusable Minecraft Plugin CI
+
+on:
+  workflow_call:
+    inputs:
+      plugin_name:
+        description: "Plugin slug used for artifact naming (e.g. my-plugin)"
+        required: true
+        type: string
+      java_version:
+        description: "Temurin JDK version"
+        required: false
+        default: "21"
+        type: string
+      gradle_task:
+        description: "Gradle tasks to run for verification and packaging"
+        required: false
+        default: "check shadowJar"
+        type: string
+      jar_glob:
+        description: "Relative glob path to locate the built JAR artifact"
+        required: false
+        default: "build/libs/*-all.jar"
+        type: string
+      working_directory:
+        description: "Gradle project root relative to repository root"
+        required: false
+        default: "."
+        type: string
+
+jobs:
+  test-and-build:
+    name: Test, Check & Build Plugin JAR
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ inputs.java_version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run checks & build plugin JAR
+        run: ./gradlew --no-daemon ${{ inputs.gradle_task }}
+
+      - name: Verify built JAR exists
+        id: jar
+        shell: bash
+        run: |
+          shopt -s nullglob globstar
+          matches=(${{ inputs.jar_glob }})
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            # Fallback to non-sources/non-javadoc plain jar if shadowJar classifier was customized
+            for f in build/libs/*.jar; do
+              case "${f}" in
+                *-sources.jar|*-javadoc.jar|*-plain.jar) continue ;;
+                *) matches+=("${f}") ;;
+              esac
+            done
+          fi
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            echo "::error::Built plugin JAR not found (pattern: ${{ inputs.jar_glob }})" >&2
+            ls -la build/libs/ 2>/dev/null || true
+            exit 1
+          fi
+          echo "Found JAR: ${matches[0]}"
+          echo "path=${matches[0]}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.plugin_name }}-test-reports
+          path: ${{ inputs.working_directory }}/build/reports/tests/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.plugin_name }}-jar
+          path: ${{ inputs.working_directory }}/${{ steps.jar.outputs.path }}
+          retention-days: 14

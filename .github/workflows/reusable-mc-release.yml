@@ -1,0 +1,361 @@
+name: Reusable Minecraft Plugin Release
+
+on:
+  workflow_call:
+    inputs:
+      plugin_name:
+        description: "Plugin slug used for JAR filename prefix (e.g. my-plugin)"
+        required: true
+        type: string
+      display_name:
+        description: "Human-readable plugin display name (e.g. MyPlugin)"
+        required: true
+        type: string
+      platform:
+        description: "Target platform label shown in release notes (paper / velocity / multi)"
+        required: false
+        default: "paper"
+        type: string
+      tag:
+        description: "Explicit release tag when invoked via workflow_dispatch (defaults to github.ref_name)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      java_version:
+        description: "Temurin JDK version"
+        required: false
+        default: "21"
+        type: string
+      gradle_task:
+        description: "Gradle tasks to run for verification and packaging"
+        required: false
+        default: "check shadowJar"
+        type: string
+      jar_glob:
+        description: "Relative glob path to locate the built JAR artifact"
+        required: false
+        default: "build/libs/*-all.jar"
+        type: string
+      working_directory:
+        description: "Gradle project root relative to repository root"
+        required: false
+        default: "."
+        type: string
+
+jobs:
+  release:
+    name: Test, Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION_NAME="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved TAG=${TAG}, PLUGIN_VERSION=${VERSION_NAME}"
+
+      - name: Set up JDK ${{ inputs.java_version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run checks & build release JAR
+        id: build
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.name }}
+        shell: bash
+        run: |
+          ./gradlew --no-daemon ${{ inputs.gradle_task }}
+
+          mkdir -p release-artifacts
+          shopt -s nullglob globstar
+          matches=(${{ inputs.jar_glob }})
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            for f in build/libs/*.jar; do
+              case "${f}" in
+                *-sources.jar|*-javadoc.jar|*-plain.jar) continue ;;
+                *) matches+=("${f}") ;;
+              esac
+            done
+          fi
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            echo "::error::Built plugin JAR not found (pattern: ${{ inputs.jar_glob }})" >&2
+            ls -la build/libs/ 2>/dev/null || true
+            exit 1
+          fi
+
+          JAR_NAME="${{ inputs.plugin_name }}-v${{ steps.version.outputs.name }}.jar"
+          cp "${matches[0]}" "release-artifacts/${JAR_NAME}"
+          (cd release-artifacts && sha256sum "${JAR_NAME}" > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+          echo "jar_name=${JAR_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare release notes
+        id: notes
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          PLATFORM: ${{ inputs.platform }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          JAVA_VERSION: ${{ inputs.java_version }}
+          JAR_NAME: ${{ steps.build.outputs.jar_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        shell: bash
+        run: |
+          python3 - <<'PY' > release-notes.md
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          display_name = os.environ["DISPLAY_NAME"]
+          platform = os.environ["PLATFORM"]
+          tag = os.environ["TAG"]
+          version_name = os.environ["VERSION_NAME"]
+          java_version = os.environ["JAVA_VERSION"]
+          jar_name = os.environ["JAR_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          server_url = os.environ["GITHUB_SERVER_URL"]
+
+          def run_git(*args):
+              res = subprocess.run(["git", *args], capture_output=True, text=True)
+              return res.returncode, res.stdout
+
+          def find_prev_tag(current_tag):
+              rc, out = run_git("describe", "--tags", "--abbrev=0", f"{current_tag}^", "--match", "v*")
+              if rc == 0 and out.strip():
+                  return out.strip()
+              rc, out = run_git("tag", "--list", "v*", "--sort=-v:refname")
+              if rc == 0:
+                  tags = [t.strip() for t in out.splitlines() if t.strip()]
+                  if current_tag in tags:
+                      idx = tags.index(current_tag)
+                      if idx + 1 < len(tags):
+                          return tags[idx + 1]
+                  elif tags:
+                      return tags[0]
+              return ""
+
+          def get_tag_annotation(current_tag):
+              rc, out = run_git("for-each-ref", "--format=%(contents)", f"refs/tags/{current_tag}")
+              if rc != 0:
+                  return ""
+              text = out.strip()
+              if not text:
+                  return ""
+              lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+              if len(lines) == 1 and re.fullmatch(
+                  rf"(?:release\s+)?{re.escape(current_tag)}|v?{re.escape(version_name)}",
+                  lines[0],
+                  flags=re.IGNORECASE,
+              ):
+                  return ""
+              return text
+
+          def get_changelog_section(ver):
+              candidates = [Path("CHANGELOG.md")]
+              rc, top = run_git("rev-parse", "--show-toplevel")
+              if rc == 0 and top.strip():
+                  root_cl = Path(top.strip()) / "CHANGELOG.md"
+                  if root_cl.resolve() != Path("CHANGELOG.md").resolve():
+                      candidates.append(root_cl)
+              header_re = re.compile(rf"^##\s+\[?v?{re.escape(ver)}\]?(?:\s|$|\()")
+              for path in candidates:
+                  if not path.is_file():
+                      continue
+                  lines = path.read_text(encoding="utf-8").splitlines()
+                  capturing = False
+                  buf = []
+                  for line in lines:
+                      if capturing:
+                          if re.match(r"^##\s+", line):
+                              break
+                          buf.append(line)
+                      elif header_re.match(line):
+                          capturing = True
+                  content = "\n".join(buf).strip()
+                  if content:
+                      return content
+              return ""
+
+          def build_git_log_notes(prev_tag, current_tag):
+              rev_range = f"{prev_tag}..{current_tag}" if prev_tag else current_tag
+              rc, out = run_git("log", "--no-merges", "--format=%H%x1f%h%x1f%s%x1f%b%x1e", rev_range)
+              if rc != 0 or not out.strip():
+                  return ""
+
+              buckets = {
+                  "breaking": [],
+                  "feat": [],
+                  "fix": [],
+                  "improve": [],
+                  "docs": [],
+                  "other": [],
+              }
+              conv_re = re.compile(r"^(?P<type>[a-zA-Z]+)(?:\((?P<scope>[^)]+)\))?(?P<breaking>!)?:\s*(?P<desc>.+)$")
+              trailer_re = re.compile(r"^(?:Signed-off-by|Co-authored-by|Reviewed-by|Acked-by|Change-Id):", re.IGNORECASE)
+
+              records = [r for r in out.split("\x1e") if r.strip()]
+              for rec in records:
+                  parts = rec.split("\x1f")
+                  if len(parts) < 3:
+                      continue
+                  full_sha = parts[0].strip()
+                  short_sha = parts[1].strip()
+                  subject = parts[2].strip()
+                  body = parts[3].strip() if len(parts) > 3 else ""
+
+                  if not subject:
+                      continue
+                  if len(records) > 1 and re.fullmatch(r"chore:\s*initial\s+(?:empty\s+)?commit", subject, re.IGNORECASE):
+                      continue
+
+                  sha_link = f"[`{short_sha}`]({server_url}/{repo}/commit/{full_sha})"
+                  m = conv_re.match(subject)
+                  is_breaking = "BREAKING CHANGE" in body
+                  if m:
+                      ctype = m.group("type").lower()
+                      scope = (m.group("scope") or "").strip()
+                      desc = m.group("desc").strip()
+                      if m.group("breaking"):
+                          is_breaking = True
+                      item = f"- **{scope}**: {desc} ({sha_link})" if scope else f"- {desc} ({sha_link})"
+                  else:
+                      ctype = "other"
+                      item = f"- {subject} ({sha_link})"
+
+                  body_lines = []
+                  for bl in body.splitlines():
+                      s = bl.strip()
+                      if not s or trailer_re.match(s):
+                          continue
+                      if s.startswith(("- ", "* ")):
+                          body_lines.append(f"  {s}")
+                      else:
+                          body_lines.append(f"  - {s}")
+                  if body_lines:
+                      item = item + "\n" + "\n".join(body_lines)
+
+                  if is_breaking:
+                      buckets["breaking"].append(item)
+                  elif ctype == "feat":
+                      buckets["feat"].append(item)
+                  elif ctype == "fix":
+                      buckets["fix"].append(item)
+                  elif ctype in ("perf", "refactor"):
+                      buckets["improve"].append(item)
+                  elif ctype == "docs":
+                      buckets["docs"].append(item)
+                  else:
+                      buckets["other"].append(item)
+
+              sections = [
+                  ("breaking", "#### 破壊的変更"),
+                  ("feat", "#### 新機能"),
+                  ("fix", "#### バグ修正"),
+                  ("improve", "#### 改善・リファクタリング"),
+                  ("docs", "#### ドキュメント"),
+                  ("other", "#### その他・メンテナンス"),
+              ]
+              out_lines = []
+              for key, heading in sections:
+                  if buckets[key]:
+                      out_lines.append(heading)
+                      out_lines.extend(buckets[key])
+                      out_lines.append("")
+              return "\n".join(out_lines).strip()
+
+          prev_tag = find_prev_tag(tag)
+          tag_notes = get_tag_annotation(tag)
+          changelog_notes = get_changelog_section(version_name)
+          auto_notes = build_git_log_notes(prev_tag, tag)
+
+          def is_detailed_markdown(text):
+              return any(
+                  ln.lstrip().startswith(("- ", "* ", "#"))
+                  for ln in text.splitlines()
+              )
+
+          if changelog_notes:
+              changes_body = changelog_notes
+          elif tag_notes and is_detailed_markdown(tag_notes):
+              changes_body = tag_notes
+          elif tag_notes and auto_notes:
+              changes_body = f"{tag_notes}\n\n{auto_notes}"
+          else:
+              changes_body = tag_notes or auto_notes or "- 変更履歴の自動抽出対象コミットはありません。"
+
+          sha_text = Path("release-artifacts/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          jar_url = f"{server_url}/{repo}/releases/download/{tag}/{jar_name}"
+          lines = [
+              f"## {display_name} {tag}",
+              "",
+              "### 更新内容",
+              "",
+              changes_body,
+              "",
+              "### ビルド情報",
+              f"- **JAR**: [`{jar_name}`]({jar_url})",
+              f"- **Platform**: `{platform}`",
+              f"- **Java**: `{java_version}+`",
+              "",
+              "### SHA-256",
+              "```",
+              sha_text,
+              "```",
+          ]
+          if prev_tag:
+              lines.extend([
+                  "",
+                  f"**Full Changelog**: {server_url}/{repo}/compare/{prev_tag}...{tag}",
+              ])
+
+          print("\n".join(lines))
+          PY
+          cat release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ inputs.display_name }} ${{ steps.version.outputs.tag }}
+          body_path: ${{ inputs.working_directory }}/release-notes.md
+          generate_release_notes: false
+          prerelease: ${{ inputs.prerelease || contains(steps.version.outputs.tag, '-') }}
+          files: |
+            ${{ inputs.working_directory }}/release-artifacts/*.jar
+            ${{ inputs.working_directory }}/release-artifacts/SHA256SUMS.txt
