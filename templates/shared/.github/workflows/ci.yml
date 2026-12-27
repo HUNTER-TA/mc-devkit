@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  ci:
+    uses: __DEVKIT_REPO__/.github/workflows/reusable-mc-ci.yml@v1
+    with:
+      plugin_name: "__PLUGIN_SLUG__"
+      java_version: "21"

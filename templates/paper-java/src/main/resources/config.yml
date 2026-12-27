@@ -1,0 +1,4 @@
+# __DISPLAY_NAME__ configuration
+message:
+  prefix: "<gray>[<aqua>__DISPLAY_NAME__</aqua>]</gray> "
+  status: "<green>Running version <white><version></white>.</green>"

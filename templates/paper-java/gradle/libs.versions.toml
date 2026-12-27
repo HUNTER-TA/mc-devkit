@@ -1,0 +1,17 @@
+[versions]
+shadow = "8.3.6"
+paperApi = "__MC_VERSION__-R0.1-SNAPSHOT"
+junit = "5.11.4"
+mockbukkit = "4.29.0"
+mcDevkitCommon = "0.1.0"
+
+[libraries]
+paper-api = { module = "io.papermc.paper:paper-api", version.ref = "paperApi" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+mockbukkit = { module = "org.mockbukkit.mockbukkit:mockbukkit-v1.21", version.ref = "mockbukkit" }
+mc-devkit-common = { module = "__COMMON_GROUP_ID__:mc-devkit-common", version.ref = "mcDevkitCommon" }
+
+[plugins]
+shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }

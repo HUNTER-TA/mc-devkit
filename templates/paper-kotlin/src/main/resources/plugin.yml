@@ -1,0 +1,14 @@
+name: ${name}
+version: '${version}'
+main: ${main}
+api-version: '${apiVersion}'
+description: __DISPLAY_NAME__ Paper/Purpur plugin
+commands:
+  __PLUGIN_ID__:
+    description: Show __DISPLAY_NAME__ status
+    usage: /__PLUGIN_ID__
+    permission: __PLUGIN_ID__.use
+permissions:
+  __PLUGIN_ID__.use:
+    description: Allows using /__PLUGIN_ID__
+    default: true

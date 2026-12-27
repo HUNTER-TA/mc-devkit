@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+build/
+dist/
+out/
+.kotlin/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Local server / secrets
+run/
+.env
+.env.*
+*.log
